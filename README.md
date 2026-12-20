@@ -19,14 +19,16 @@ Please dont bring this into a sync you care about future updates are planned and
 4. when your done playing or need to disconnect run ap_disconnect
 
 ## some debug commands incase something breaks
-ap_lock_rarity-locks a rarity
-ap_lock_type-locks a type of gun
-ap_rarities-shows rarity locked status
-ap_types-shows types locked status
-ap_unlock_rarity-unlocks a rarity
-ap_unlock_type-unlocks a type of gun
-ap_lock_area-locks an area
-ap_unlock_all_areas-unlocks all areas
-ap_unlock_area-unlock an area
-ap_area_locks_off-disables area locks
-ap_area_locks_on-enables area locks
+| command             | what it does                |
+|---------------------|-----------------------------|
+| ap_lock_rarity      | locks a rarity              |
+| ap_lock_type        | locks a type of gun         |
+| ap_rarities         | shows raritys locked status |
+| ap_types            | shows types locked staus    |
+| ap_unlock_rarity    | unlocks a rarity            |
+| ap_unlock_type      | unlocks a gun type          |
+| ap_lock_area        | locks an area               |
+| ap_unlock_all_areas | unlocks all areas           |
+| ap_unlock_area      | unlock an area              |
+| ap_area_locks_off   | turns off area locks        |
+| ap_area_locks_on    | turns on area locks         |
