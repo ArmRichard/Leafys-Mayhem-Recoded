@@ -1,0 +1,8 @@
+{
+  "game": "Borderlands 3",
+  "world_version": "0.0.35",
+  "minimum_ap_version": "0.6.0",
+  "authors": ["OnlyLeafeon"],
+  "version": 7,
+  "compatible_version": 7
+}

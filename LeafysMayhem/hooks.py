@@ -1,14 +1,27 @@
 from __future__ import annotations
 
 import argparse
+import json
+from pathlib import Path
 
+import unrealsdk
 from unrealsdk.hooks import Type
 from unrealsdk.unreal import BoundFunction, UObject, WrappedStruct
 
 from mods_base import ENGINE, command, get_pc, hook
 
-from .locks import ensure_default_weapon_locks
-from .LeafysMayhem.utils import log, send_location_check
+from .area_locks import note_current_map
+from .chat import flush_chat_messages
+from .challenges import check_lucky_dice
+from .locks import apply_gun_locks
+from .utils import (
+    flush_notifications,
+    has_location,
+    hold_hud_messages,
+    log,
+    send_location_check,
+    set_gameplay_ready,
+)
 
 
 def _read_mission_list():
@@ -115,11 +128,251 @@ def _on_health_depleted(obj: UObject, args: WrappedStruct, ret, func: BoundFunct
 _last_mission_status: dict[str, int] = {}
 
 
+# Map-entry POI checks. When the current map changes, read the game's loaded
+# ZoneMapData objects (ZoneMapPOIList, the same data as the ZoneMapData_*.json
+# dumps) and treat every POI whose sublevel prefix starts with the map's name
+# as triggered: log its PointOfInterestObjectName, and send it if it's in
+# locations.json. The ZoneMapData may not be loaded the instant the map
+# changes, so this retries each tick (capped) until it sees any POIs.
+# UNTESTED in-game: find_all on the ZoneMapData class, the world-name format
+# and the map-name -> sublevel-prefix match are all assumptions; the logs
+# below are there to show which one is wrong if nothing happens.
+_POI_MAX_ATTEMPTS = 600
+_poi_world: str | None = None
+_poi_attempts = 0
+_poi_done = False
+
+
+def _short_object_name(obj) -> str:
+    return _full_object_path(obj).rsplit(".", 1)[-1]
+
+
+def _full_object_path(obj) -> str:
+    text = str(obj)
+    if "'" in text:
+        text = text.split("'", 1)[1].rstrip("'")
+    return text
+
+
+def _is_wonderlands() -> bool:
+    from . import _detect_game_name
+
+    return "wonderlands" in _detect_game_name().lower()
+
+
+# In Wonderlands the POI id is written the way the game prints actors, with
+# the full map path (e.g. "/Game/Maps/Zone_1/Tutorial/Tutorial_P.Tutorial_P:
+# PersistentLevel.<Actor>"), instead of the short sublevel prefix that
+# ZoneMapData stores. The path used is the CURRENT map's, so a POI that lives
+# in a streamed sublevel gets the persistent map's path, which may not match
+# that sublevel's real path - untested in-game.
+def _poi_check_name(raw_name: str, world_path: str) -> str:
+    if not _is_wonderlands() or ":" not in raw_name:
+        return raw_name
+    return f"{world_path}:{raw_name.split(':', 1)[1]}"
+
+
+@command(description="Write every POI from the loaded ZoneMapData to pois_<map>.json next to the mod")
+def ap_dump_pois(args: argparse.Namespace) -> None:  # noqa: ARG001 - required by command signature
+    try:
+        world_path = _full_object_path(ENGINE.GameViewport.World)
+        world = world_path.rsplit(".", 1)[-1]
+    except Exception as e:
+        log(f"<poi dump> couldn't read the current map: {e!r}")
+        return
+
+    zones: dict[str, list[dict]] = {}
+    try:
+        for zone_map in unrealsdk.find_all("ZoneMapData_Base_C", False):
+            pois: list[dict] = []
+            for poi in zone_map.ZoneMapPOIList:
+                raw_name = str(poi.PointOfInterestObjectName)
+                entry: dict = {
+                    "name": raw_name,
+                    "check_name": _poi_check_name(raw_name, world_path),
+                    "type": _short_object_name(poi.PointOfInterestType),
+                }
+                try:
+                    t = poi.PointOfInterestTransform.Translation
+                    entry["x"], entry["y"], entry["z"] = float(t.X), float(t.Y), float(t.Z)
+                except Exception:
+                    pass
+                pois.append(entry)
+            zones[_short_object_name(zone_map)] = pois
+    except Exception as e:
+        log(f"<poi dump> couldn't read ZoneMapData: {e!r}")
+        return
+
+    if not zones:
+        log("<poi dump> no ZoneMapData objects found")
+        return
+
+    out_path = Path(__file__).parent / f"pois_{world}.json"
+    try:
+        with open(out_path, "w", encoding="utf-8") as f:
+            json.dump({"map": world, "zones": zones}, f, indent=2)
+    except Exception as e:
+        log(f"<poi dump> couldn't write {out_path}: {e!r}")
+        return
+
+    total = sum(len(p) for p in zones.values())
+    log(f"<poi dump> wrote {total} POIs from {len(zones)} zone(s) to {out_path}")
+
+
+_DICE_CLASS_PATHS = (
+    "/Game/InteractiveObjects/CrewChallenges/GoldenDice/_Design/IO_Challenge_GoldenDice.IO_Challenge_GoldenDice_C",
+    "/Game/InteractiveObjects/CrewChallenges/GoldenDice/_Design/IO_Challenge_GoldenDice_Tier1.IO_Challenge_GoldenDice_Tier1_C",
+)
+
+
+# Class names come from the strings in Abyss_P.umap (IO_Challenge_GoldenDice_C
+# and IO_Challenge_GoldenDice_Tier1_C); the find_class/find_all calls and the
+# location read below are untested in-game. Only dice actors that are loaded
+# in the current map show up.
+@command(description="Write every loaded golden dice actor (name + position) to dice_<map>.json next to the mod")
+def ap_dump_dice(args: argparse.Namespace) -> None:  # noqa: ARG001 - required by command signature
+    try:
+        world = _short_object_name(ENGINE.GameViewport.World)
+    except Exception as e:
+        log(f"<dice dump> couldn't read the current map: {e!r}")
+        return
+
+    dice: list[dict] = []
+    for class_path in _DICE_CLASS_PATHS:
+        class_name = class_path.rsplit(".", 1)[-1]
+        try:
+            actors = list(unrealsdk.find_all(unrealsdk.find_class(class_path), False))
+        except Exception as e:
+            log(f"<dice dump> find_class/find_all failed for {class_name}: {e!r}")
+            try:
+                actors = list(unrealsdk.find_all(class_name, False))
+            except Exception as e2:
+                log(f"<dice dump> fallback find_all failed for {class_name}: {e2!r}")
+                continue
+        for actor in actors:
+            entry: dict = {"name": _full_object_path(actor), "class": class_name}
+            try:
+                loc = actor.K2_GetActorLocation()
+                entry["x"], entry["y"], entry["z"] = float(loc.X), float(loc.Y), float(loc.Z)
+            except Exception as e:
+                entry["location_error"] = repr(e)
+            dice.append(entry)
+
+    if not dice:
+        log("<dice dump> no golden dice actors found in the loaded map")
+        return
+
+    out_path = Path(__file__).parent / f"dice_{world}.json"
+    try:
+        with open(out_path, "w", encoding="utf-8") as f:
+            json.dump({"map": world, "dice": dice}, f, indent=2)
+    except Exception as e:
+        log(f"<dice dump> couldn't write {out_path}: {e!r}")
+        return
+    log(f"<dice dump> wrote {len(dice)} dice to {out_path}")
+
+
+def _check_map_pois() -> None:
+    global _poi_world, _poi_attempts, _poi_done
+
+    try:
+        world_path = _full_object_path(ENGINE.GameViewport.World)
+        world = world_path.rsplit(".", 1)[-1]
+    except Exception:
+        return
+
+    if world != _poi_world:
+        _poi_world = world
+        _poi_attempts = 0
+        _poi_done = False
+        log(f"<poi> entered map {world}")
+
+    if _poi_done:
+        return
+
+    _poi_attempts += 1
+    if _poi_attempts > _POI_MAX_ATTEMPTS:
+        _poi_done = True
+        log(f"<poi> gave up on {world}: no ZoneMapData POIs found after {_POI_MAX_ATTEMPTS} ticks")
+        return
+
+    token = world.split("_")[0].lower()
+    total = 0
+    matched: list[tuple[str, str]] = []
+    prefixes: set[str] = set()
+    try:
+        for zone_map in unrealsdk.find_all("ZoneMapData_Base_C", False):
+            for poi in zone_map.ZoneMapPOIList:
+                total += 1
+                name = str(poi.PointOfInterestObjectName)
+                prefix = name.split(":", 1)[0]
+                prefixes.add(prefix)
+                if prefix.lower().startswith(token):
+                    matched.append((name, _short_object_name(poi.PointOfInterestType)))
+    except Exception as e:
+        if _poi_attempts == 1:
+            log(f"<poi> couldn't read ZoneMapData: {e!r}")
+        return
+
+    if total == 0:
+        return
+
+    _poi_done = True
+    log(f"<poi> {len(matched)} of {total} POIs match map {world} (token {token!r})")
+    if not matched:
+        log(f"<poi> no match - sublevel prefixes seen: {sorted(prefixes)[:20]}")
+    for name, poi_type in matched:
+        check_name = _poi_check_name(name, world_path)
+        log(f"<poi> triggered {check_name} ({poi_type})")
+        if has_location(check_name):
+            send_location_check(check_name)
+
+
 @hook("/Script/Engine.Actor:ReceiveTick", Type.POST)
 def _on_actor_tick(obj: UObject, args: WrappedStruct, ret, func: BoundFunction) -> None:
+    # HUD messages must run on the game thread. The old timer thread made the
+    # game drop them, so checks only reached the log.
+    try:
+        flush_notifications()
+    except Exception as e:
+        log(f"<notify> unexpected error: {e!r}")
+
+    # Archipelago chat must run on the game thread.
+    try:
+        flush_chat_messages()
+    except Exception as e:
+        log(f"<chat> unexpected error: {e!r}")
+
+    # Gun locks are one-time pool mutations. The loot pools may not be loaded
+    # when the slot data arrives, so this retries from the game thread until
+    # every pool is resolved, then stops (see locks.py).
+    try:
+        apply_gun_locks()
+    except Exception as e:
+        log(f"<gun> unexpected error: {e!r}")
+
     if "BPCont_Player_C_0" not in str(obj):
         return
-    ensure_default_weapon_locks()
+
+    # The player character is ticking, so the gameplay HUD exists. Messages
+    # queued in the main menu may show now.
+    set_gameplay_ready()
+
+    try:
+        _check_map_pois()
+    except Exception as e:
+        log(f"<poi> unexpected error: {e!r}")
+
+    try:
+        note_current_map()
+    except Exception as e:
+        log(f"<area> unexpected error: {e!r}")
+
+    # Lucky Dice (Wonderlands): new GUIDs in the collected list become checks.
+    try:
+        check_lucky_dice()
+    except Exception as e:
+        log(f"<dice> unexpected error: {e!r}")
 
     try:
         mission_list = _read_mission_list()
@@ -136,4 +389,6 @@ def _on_actor_tick(obj: UObject, args: WrappedStruct, ret, func: BoundFunction) 
             _last_mission_status[key] = status
             log(f"<mission status> {key} -> {status}")
             if status == 2:
+                # The mission complete banner covers the HUD for about 8 s.
+                hold_hud_messages(9.0)
                 send_location_check(_mission_internal_name(key))

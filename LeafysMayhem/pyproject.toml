@@ -1,11 +1,11 @@
 [project]
 name = "LM"
-version = "0.0.5"
+version = "0.0.35"
 authors = [{ name = "OnlyLeafeon" }]
-description = "An archipelago.gg implementaion for Borderlands 3"
+description = "An archipelago.gg implementaion for Borderlands 3/ Wonderlands"
 
 [project.urls]
-Source = ""
+Source = "https://github.com/OnlyLeafeon/Leafys-Mayhem"
 
 [tool.sdkmod]
 name = "Leafys Mayhem"
