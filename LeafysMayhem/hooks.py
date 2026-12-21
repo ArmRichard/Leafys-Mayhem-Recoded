@@ -11,7 +11,6 @@ from unrealsdk.unreal import BoundFunction, UObject, WrappedStruct
 from mods_base import ENGINE, command, get_pc, hook
 
 from .area_locks import note_current_map
-from .chat import flush_chat_messages
 from .challenges import check_lucky_dice
 from .locks import apply_gun_locks
 from .utils import (
@@ -336,12 +335,6 @@ def _on_actor_tick(obj: UObject, args: WrappedStruct, ret, func: BoundFunction) 
         flush_notifications()
     except Exception as e:
         log(f"<notify> unexpected error: {e!r}")
-
-    # Archipelago chat must run on the game thread.
-    try:
-        flush_chat_messages()
-    except Exception as e:
-        log(f"<chat> unexpected error: {e!r}")
 
     # Gun locks are one-time pool mutations. The loot pools may not be loaded
     # when the slot data arrives, so this retries from the game thread until
