@@ -277,7 +277,8 @@ def _check_map_pois() -> None:
     try:
         world_path = _full_object_path(ENGINE.GameViewport.World)
         world = world_path.rsplit(".", 1)[-1]
-    except Exception:
+    except Exception as e:
+        log(f"World path unable to be found {e!r}")
         return
 
     if world != _poi_world:
@@ -326,51 +327,54 @@ def _check_map_pois() -> None:
         if has_location(check_name):
             send_location_check(check_name)
 
+# Private helper function for running through
+_failures: dict[str, int] = {}
 
-@hook("/Script/Engine.Actor:ReceiveTick", Type.POST)
+def _run_step(tag: str, fn, *, max_failures: int = 5) -> None:
+    if _failures.get(tag, 0) >= max_failures:
+        return
+    try:
+        fn()
+        _failures[tag] = 0
+    except Exception as e:
+        count = _failures.get(tag, 0) + 1
+        _failures[tag] = count
+        log(f"<{tag}> ({count}/{max_failures}) {e!r}")
+
+
+# Now using the PlayerTick instead of Entity updates to check hooks. Reduces the amount of ticks from hundreds every frame to just a few. Might
+# need readjusting for enemy randomizer functionality if added later.
+@hook("/Script/Engine.PlayerController:PlayerTick", Type.POST)
 def _on_actor_tick(obj: UObject, args: WrappedStruct, ret, func: BoundFunction) -> None:
     # HUD messages must run on the game thread. The old timer thread made the
     # game drop them, so checks only reached the log.
-    try:
-        flush_notifications()
-    except Exception as e:
-        log(f"<notify> unexpected error: {e!r}")
+
+    _run_step("flush_notifs", flush_notifications())
 
     # Gun locks are one-time pool mutations. The loot pools may not be loaded
     # when the slot data arrives, so this retries from the game thread until
-    # every pool is resolved, then stops (see locks.py).
+    # every pool is resolved, then stops (see locks.py). Due to this necessity,
+    # gun locks are withheld from the 5 check system for running steps.
     try:
         apply_gun_locks()
     except Exception as e:
         log(f"<gun> unexpected error: {e!r}")
 
-    if "BPCont_Player_C_0" not in str(obj):
-        return
-
     # The player character is ticking, so the gameplay HUD exists. Messages
     # queued in the main menu may show now.
     set_gameplay_ready()
 
-    try:
-        _check_map_pois()
-    except Exception as e:
-        log(f"<poi> unexpected error: {e!r}")
+    _run_step("check_pois", _check_map_pois())
+    _run_step("note_map", note_current_map())
 
-    try:
-        note_current_map()
-    except Exception as e:
-        log(f"<area> unexpected error: {e!r}")
-
-    # Lucky Dice (Wonderlands): new GUIDs in the collected list become checks.
-    try:
-        check_lucky_dice()
-    except Exception as e:
-        log(f"<dice> unexpected error: {e!r}")
+    # Wonderlands only. Adds new GUIDs to the collected list to become checks.
+    _run_step("check_dice", check_lucky_dice())
 
     try:
         mission_list = _read_mission_list()
     except Exception:
         return
+
 
     for mission in mission_list:
         try:
